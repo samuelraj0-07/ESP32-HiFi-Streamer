@@ -1,12 +1,13 @@
 package com.hifi.esp32streamer
 
 import android.Manifest
-import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.*
 import android.content.*
 import android.content.pm.*
 import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.*
 import android.media.projection.*
 import android.media.session.*
@@ -15,7 +16,6 @@ import android.net.wifi.WifiNetworkSpecifier
 import android.os.*
 import android.provider.Settings
 import android.view.*
-import android.view.accessibility.AccessibilityEvent
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -34,6 +34,8 @@ object State {
     const val NOTIF_ID = 1001
     const val ACT_START = "com.hifi.esp32streamer.START"
     const val ACT_STOP = "com.hifi.esp32streamer.STOP"
+    const val ACT_VOL_UP = "com.hifi.esp32streamer.VOL_UP"
+    const val ACT_VOL_DOWN = "com.hifi.esp32streamer.VOL_DOWN"
     const val ACT_REPOST = "com.hifi.esp32streamer.REPOST"
 
     @Volatile var running = false
@@ -65,6 +67,11 @@ object State {
 object Notif {
     private const val CH = "HiFiStream"
 
+    private fun svcPi(ctx: Context, req: Int, act: String) = PendingIntent.getService(
+        ctx, req, Intent(ctx, AudioCaptureService::class.java).apply { action = act },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
     fun build(ctx: Context): Notification {
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(NotificationChannel(CH, "ESP32 Audio", NotificationManager.IMPORTANCE_LOW))
@@ -72,7 +79,6 @@ object Notif {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val repostPi = PendingIntent.getBroadcast(ctx, 99, Intent(State.ACT_REPOST).setPackage(ctx.packageName), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val stopPi = PendingIntent.getService(ctx, 1, Intent(ctx, AudioCaptureService::class.java).apply { action = State.ACT_STOP }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val msg = when {
             State.espConnected -> "Transferring raw 24-bit • VOL ${State.vol}/${State.MAX_VOL}"
             State.wifiReady -> "Wi-Fi linked — connecting ESP32..."
@@ -83,7 +89,9 @@ object Notif {
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(openPi).setDeleteIntent(repostPi)
             .setOngoing(true).setOnlyAlertOnce(true).setAutoCancel(false)
-            .addAction(android.R.drawable.ic_media_pause, "STOP", stopPi)
+            .addAction(android.R.drawable.ic_media_rew, "VOL -", svcPi(ctx, 3, State.ACT_VOL_DOWN))
+            .addAction(android.R.drawable.ic_media_ff, "VOL +", svcPi(ctx, 4, State.ACT_VOL_UP))
+            .addAction(android.R.drawable.ic_media_pause, "STOP", svcPi(ctx, 1, State.ACT_STOP))
             .build().apply { flags = flags or Notification.FLAG_NO_CLEAR or Notification.FLAG_ONGOING_EVENT }
     }
 
@@ -117,35 +125,12 @@ object WifiBridge {
     }
 }
 
-class VolumeKeyService : AccessibilityService() {
-    override fun onServiceConnected() {
-        serviceInfo = serviceInfo?.apply { flags = flags or AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS }
-    }
-    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
-    override fun onInterrupt() {}
-    override fun onKeyEvent(e: KeyEvent): Boolean {
-        if (!State.running) return false
-        val k = e.keyCode
-        if (k != KeyEvent.KEYCODE_VOLUME_UP && k != KeyEvent.KEYCODE_VOLUME_DOWN && k != KeyEvent.KEYCODE_VOLUME_MUTE) return false
-        if (e.action == KeyEvent.ACTION_DOWN) {
-            State.vol = when (k) {
-                KeyEvent.KEYCODE_VOLUME_UP -> (State.vol + 1).coerceAtMost(State.MAX_VOL)
-                KeyEvent.KEYCODE_VOLUME_DOWN -> (State.vol - 1).coerceAtLeast(0)
-                else -> 0
-            }
-            AudioCaptureService.vp?.currentVolume = State.vol
-            Notif.show(this)
-        }
-        return true
-    }
-}
-
 class MainActivity : AppCompatActivity() {
     private lateinit var pm: MediaProjectionManager
     private lateinit var am: AudioManager
     private lateinit var txt: TextView
     private lateinit var btn: Button
-    private lateinit var accHint: TextView
+    private lateinit var ovHint: TextView
     private val h = Handler(Looper.getMainLooper())
     private val tick = object : Runnable { override fun run() { refresh(); h.postDelayed(this, 250) } }
 
@@ -159,25 +144,21 @@ class MainActivity : AppCompatActivity() {
             textSize = 17f; setTextColor(Color.WHITE); setPadding(pad, pad / 2, pad, pad / 2)
             setOnClickListener { if (State.running) startService(Intent(this@MainActivity, AudioCaptureService::class.java).apply { action = State.ACT_STOP }) else startConnect() }
         }
-        accHint = TextView(this).apply {
-            text = "Tap here once to enable outside-app Volume Buttons"
+        ovHint = TextView(this).apply {
+            text = "Tap here once to enable Floating Volume Pill"
             textSize = 13f; setTextColor(Color.parseColor("#FFB300")); gravity = Gravity.CENTER; setPadding(0, pad, 0, 0)
-            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            setOnClickListener { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
             setBackgroundColor(Color.parseColor("#121315")); setPadding(pad, pad, pad, pad)
-            addView(txt); addView(btn); addView(accHint)
+            addView(txt); addView(btn); addView(ovHint)
         })
         askPerms(); refresh()
     }
 
-    private fun isVolServiceOn(): Boolean =
-        Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-            ?.contains(VolumeKeyService::class.java.simpleName) == true
-
     private fun refresh() {
-        accHint.visibility = if (isVolServiceOn()) View.GONE else View.VISIBLE
+        ovHint.visibility = if (Settings.canDrawOverlays(this)) View.GONE else View.VISIBLE
         when {
             !State.running -> { txt.text = "IDLE"; txt.setTextColor(Color.GRAY); btn.text = "CONNECT TO ESP32"; btn.setBackgroundColor(Color.parseColor("#1B5E20")) }
             State.espConnected -> { txt.text = "TRANSFERRING (VOL ${State.vol}/${State.MAX_VOL})"; txt.setTextColor(Color.parseColor("#00E676")); btn.text = "DISCONNECT"; btn.setBackgroundColor(Color.parseColor("#B71C1C")) }
@@ -190,12 +171,8 @@ class MainActivity : AppCompatActivity() {
         if (State.running && e.keyCode in intArrayOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE)) {
             State.mute(am)
             if (e.action == KeyEvent.ACTION_DOWN) {
-                State.vol = when (e.keyCode) {
-                    KeyEvent.KEYCODE_VOLUME_UP -> (State.vol + 1).coerceAtMost(State.MAX_VOL)
-                    KeyEvent.KEYCODE_VOLUME_DOWN -> (State.vol - 1).coerceAtLeast(0)
-                    else -> 0
-                }
-                AudioCaptureService.vp?.currentVolume = State.vol; Notif.show(this); refresh()
+                val delta = when (e.keyCode) { KeyEvent.KEYCODE_VOLUME_UP -> 1; KeyEvent.KEYCODE_VOLUME_DOWN -> -1; else -> -State.MAX_VOL }
+                AudioCaptureService.setVol(this, State.vol + delta); refresh()
             }
             return true
         }
@@ -232,11 +209,25 @@ class MainActivity : AppCompatActivity() {
 }
 
 class AudioCaptureService : Service() {
-    companion object { @Volatile var vp: VolumeProvider? = null }
+    companion object {
+        @Volatile var vp: VolumeProvider? = null
+        @Volatile var pillTxt: TextView? = null
+        private val mainH = Handler(Looper.getMainLooper())
+
+        fun setVol(ctx: Context, newVol: Int) {
+            State.vol = newVol.coerceIn(0, State.MAX_VOL)
+            vp?.currentVolume = State.vol
+            mainH.post { pillTxt?.text = "${State.vol}" }
+            Notif.show(ctx.applicationContext)
+        }
+    }
+
     private var proj: MediaProjection? = null
     private var rec: AudioRecord? = null
     private var thr: Thread? = null
     private var sess: MediaSession? = null
+    private var wm: WindowManager? = null
+    private var pillView: View? = null
     private lateinit var am: AudioManager
     @Volatile private var playing = false
 
@@ -247,6 +238,7 @@ class AudioCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         am.registerAudioPlaybackCallback(pbCb, null)
         val f = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) registerReceiver(volRx, f, Context.RECEIVER_EXPORTED) else registerReceiver(volRx, f)
@@ -254,15 +246,60 @@ class AudioCaptureService : Service() {
     }
 
     override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
-        if (i?.action == State.ACT_STOP) { stopAll(); return START_NOT_STICKY }
-        if (i?.action == State.ACT_START && !State.running) {
-            val n = Notif.build(this)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) startForeground(State.NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-            else startForeground(State.NOTIF_ID, n)
-            @Suppress("DEPRECATION") val di: Intent? = i.getParcelableExtra("DI")
-            if (di != null) startStream(i.getIntExtra("RC", Activity.RESULT_CANCELED), di) else stopAll()
+        when (i?.action) {
+            State.ACT_STOP -> { stopAll(); return START_NOT_STICKY }
+            State.ACT_VOL_UP -> { setVol(this, State.vol + 1); return START_STICKY }
+            State.ACT_VOL_DOWN -> { setVol(this, State.vol - 1); return START_STICKY }
+            State.ACT_START -> if (!State.running) {
+                val n = Notif.build(this)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) startForeground(State.NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                else startForeground(State.NOTIF_ID, n)
+                @Suppress("DEPRECATION") val di: Intent? = i.getParcelableExtra("DI")
+                if (di != null) startStream(i.getIntExtra("RC", Activity.RESULT_CANCELED), di) else stopAll()
+            }
         }
         return START_STICKY
+    }
+
+    private fun showPill() {
+        if (!Settings.canDrawOverlays(this) || pillView != null) return
+        val d = resources.displayMetrics.density
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = resources.displayMetrics.widthPixels - (52 * d).toInt()
+            y = (resources.displayMetrics.heightPixels * 0.38f).toInt()
+        }
+        fun mkBtn(lbl: String, col: Int, sz: Float) = TextView(this).apply {
+            text = lbl; textSize = sz; typeface = Typeface.DEFAULT_BOLD; setTextColor(col)
+            gravity = Gravity.CENTER; setPadding((12 * d).toInt(), (7 * d).toInt(), (12 * d).toInt(), (7 * d).toInt())
+        }
+        val bUp = mkBtn("+", Color.WHITE, 18f).apply { setOnClickListener { setVol(this@AudioCaptureService, State.vol + 1) } }
+        val mid = mkBtn("${State.vol}", Color.parseColor("#00E676"), 13f).apply {
+            var sx = 0; var sy = 0; var tx = 0f; var ty = 0f
+            setOnTouchListener { _, e ->
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> { sx = lp.x; sy = lp.y; tx = e.rawX; ty = e.rawY }
+                    MotionEvent.ACTION_MOVE -> { lp.x = sx + (e.rawX - tx).toInt(); lp.y = sy + (e.rawY - ty).toInt(); try { wm?.updateViewLayout(pillView, lp) } catch (_: Exception) {} }
+                }; true
+            }
+        }
+        val bDn = mkBtn("−", Color.WHITE, 18f).apply { setOnClickListener { setVol(this@AudioCaptureService, State.vol - 1) } }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            background = GradientDrawable().apply { setColor(Color.argb(215, 20, 22, 26)); cornerRadius = 20f * d; setStroke((1.5f * d).toInt(), Color.parseColor("#50555E")) }
+            addView(bUp); addView(mid); addView(bDn)
+        }
+        pillTxt = mid; pillView = box
+        try { wm?.addView(box, lp) } catch (_: Exception) { pillView = null; pillTxt = null }
+    }
+
+    private fun hidePill() {
+        pillView?.let { v -> mainH.post { try { wm?.removeView(v) } catch (_: Exception) {} } }
+        pillView = null; pillTxt = null
     }
 
     private fun openRec(rate: Int): AudioRecord? {
@@ -282,12 +319,13 @@ class AudioCaptureService : Service() {
 
         State.running = true; State.mute(am)
         vp = object : VolumeProvider(VOLUME_CONTROL_ABSOLUTE, State.MAX_VOL, State.vol) {
-            override fun onAdjustVolume(d: Int) { State.vol = (State.vol + d.sign).coerceIn(0, State.MAX_VOL); currentVolume = State.vol; Notif.show(this@AudioCaptureService) }
-            override fun onSetVolumeTo(v: Int) { State.vol = v.coerceIn(0, State.MAX_VOL); currentVolume = State.vol; Notif.show(this@AudioCaptureService) }
+            override fun onAdjustVolume(d: Int) = setVol(this@AudioCaptureService, State.vol + d.sign)
+            override fun onSetVolumeTo(v: Int) = setVol(this@AudioCaptureService, v)
         }
         sess = MediaSession(this, "Esp32Audio").apply {
             setPlaybackToRemote(vp!!); setPlaybackState(PlaybackState.Builder().setState(PlaybackState.STATE_PLAYING, 0L, 1f).build()); isActive = true
         }
+        mainH.post { showPill() }
         Notif.show(this)
 
         thr = thread(start = true, name = "RawPcm24") {
@@ -350,6 +388,7 @@ class AudioCaptureService : Service() {
         try { rec?.stop(); rec?.release() } catch (_: Exception) {}; rec = null
         try { proj?.stop() } catch (_: Exception) {}; proj = null
         vp = null; sess?.let { try { it.isActive = false; it.release() } catch (_: Exception) {} }; sess = null
+        hidePill()
         WifiBridge.disconnect(applicationContext); State.unmute(am)
         stopForeground(STOP_FOREGROUND_REMOVE); Notif.cancel(this); stopSelf()
     }
