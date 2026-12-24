@@ -45,10 +45,10 @@ object State {
     @Volatile var vol = MAX_VOL
     @Volatile var savedVol = -1
 
+    // -4.5 dB ceiling matches PCM5102A (2.10V RMS) cleanly to TPA 2.1 input (1.25V RMS)
     fun gain(): Float = when {
         vol <= 0 -> 0f
-        vol >= MAX_VOL -> 1f
-        else -> 10.0.pow((vol - MAX_VOL) * 2.5 / 20.0).toFloat()
+        else -> 10.0.pow((-4.5 + (vol - MAX_VOL) * 2.5) / 20.0).toFloat()
     }
 
     fun mute(am: AudioManager) {
@@ -183,7 +183,7 @@ class MainActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             askPerms(); Toast.makeText(this, "Grant audio permission first", Toast.LENGTH_SHORT).show(); return
         }
-        WifiBridge.connect(this)
+        // Wi-Fi popup now opens cleanly AFTER Screen Capture is granted (inside AudioCaptureService.startStream)
         startActivityForResult(pm.createScreenCaptureIntent(), 202)
     }
 
@@ -194,7 +194,9 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.startForegroundService(this, Intent(this, AudioCaptureService::class.java).apply {
                 action = State.ACT_START; putExtra("RC", res); putExtra("DI", data)
             })
-        } else if (req == 202) { WifiBridge.disconnect(this); refresh() }
+        } else if (req == 202) {
+            refresh()
+        }
     }
 
     private fun askPerms() {
@@ -318,6 +320,8 @@ class AudioCaptureService : Service() {
         if (rec == null) { stopAll(); return }
 
         State.running = true; State.mute(am)
+        WifiBridge.connect(applicationContext)
+
         vp = object : VolumeProvider(VOLUME_CONTROL_ABSOLUTE, State.MAX_VOL, State.vol) {
             override fun onAdjustVolume(d: Int) = setVol(this@AudioCaptureService, State.vol + d.sign)
             override fun onSetVolumeTo(v: Int) = setVol(this@AudioCaptureService, v)
@@ -365,7 +369,11 @@ class AudioCaptureService : Service() {
                 if (State.wifiReady) {
                     try {
                         if (sock == null || sock.isClosed || !sock.isConnected) {
-                            sock = State.net?.socketFactory?.createSocket()?.apply { tcpNoDelay = true; connect(InetSocketAddress(State.IP, State.PORT), 2000) }
+                            sock = State.net?.socketFactory?.createSocket()?.apply {
+                                tcpNoDelay = true
+                                sendBufferSize = 65536
+                                connect(InetSocketAddress(State.IP, State.PORT), 2000)
+                            }
                             out = sock?.getOutputStream()
                         }
                         if (out != null) {
